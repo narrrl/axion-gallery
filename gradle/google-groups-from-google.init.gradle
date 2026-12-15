@@ -1,0 +1,23 @@
+// Ask only Google's Maven for Google's groups.
+//
+// upstream/android/settings.gradle.kts lists Maven Central first, without a
+// content filter, so Gradle asks Central for the Android Gradle plugin and
+// AndroidX before it asks Google. On a runner with an empty Gradle cache,
+// Central answered those requests with 429 Too Many Requests, and Gradle
+// stops at that error instead of moving on to Google. Excluding the groups
+// that only Google publishes keeps those requests off Central.
+def googleOnly = { repositories ->
+    repositories.withType(MavenArtifactRepository).configureEach { repo ->
+        if (repo.url.toString().startsWith('https://repo.maven.apache.org/')) {
+            repo.content {
+                excludeGroupByRegex('com\\.android.*')
+                excludeGroupByRegex('androidx\\..*')
+            }
+        }
+    }
+}
+
+settingsEvaluated { settings ->
+    googleOnly(settings.pluginManagement.repositories)
+    googleOnly(settings.dependencyResolutionManagement.repositories)
+}

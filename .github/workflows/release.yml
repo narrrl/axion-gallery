@@ -122,16 +122,6 @@ jobs:
             cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked
           fi
       - uses: gradle/actions/setup-gradle@v4
-      # This repository has no warm Gradle cache, so every plugin comes from
-      # the network. Say what Google's Maven answers for the Android plugin,
-      # so a failed resolve below can be told apart from an outage.
-      - name: Check Google Maven
-        run: |
-          marker=com/android/application/com.android.application.gradle.plugin
-          for url in "https://dl.google.com/dl/android/maven2/$marker/maven-metadata.xml" \
-                     "https://dl.google.com/dl/android/maven2/$marker/8.13.2/com.android.application.gradle.plugin-8.13.2.pom"; do
-            curl -sS -o /dev/null -w '%{http_code} %{url_effective}\n' --retry 3 "$url" || true
-          done
       - name: Signed release APK
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -143,8 +133,9 @@ jobs:
           keystore="$RUNNER_TEMP/release.p12"
           (umask 077 && printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$keystore")
           unset RELEASE_KEYSTORE_BASE64
-          PG_ANDROID_KEYSTORE="$keystore" upstream/android/gradlew -p upstream/android --no-daemon --no-configuration-cache --info \
-            assembleAxionRelease lintAxionRelease 2>&1 | grep -v -i -E "password" | grep -E -i "resolv|could not|status|dl\.google|maven|FAIL|BUILD|error|> Task" ; test "${PIPESTATUS[0]}" -eq 0
+          PG_ANDROID_KEYSTORE="$keystore" upstream/android/gradlew -p upstream/android --no-daemon --no-configuration-cache \
+            --init-script "$PWD/gradle/google-groups-from-google.init.gradle" \
+            assembleAxionRelease lintAxionRelease
           rm -f "$keystore"
           apk=upstream/android/app/build/outputs/apk/axion/release/app-axion-release.apk
           "$ANDROID_HOME/build-tools/${BUILD_TOOLS}/apksigner" verify --print-certs "$apk" | grep -v -i "password"
