@@ -1,0 +1,258 @@
+name: Release
+
+# A tag vX.Y.Z releases Axion Gallery, the `axion` build of the upstream/
+# submodule, which has to be checked out at proton-gallery's own vX.Y.Z. Run it
+# by hand to build everything without publishing it.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 30.0.16248370
+  BUILD_TOOLS: 37.0.0
+  CARGO_NDK_VERSION: 4.1.2
+
+jobs:
+  verify:
+    name: Tag and upstream version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - name: Determine version
+        id: version
+        run: |
+          upstream="$(sed -n 's/^version = "\([^"]*\)"/\1/p' upstream/Cargo.toml | head -n1)"
+          if [[ $GITHUB_REF == refs/tags/* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            # The tag names the upstream release it packs.
+            test "$version" = "$upstream" || {
+              echo "::error::tag $GITHUB_REF_NAME, but upstream/ is at $upstream"
+              exit 1
+            }
+            git -C upstream fetch -q --depth=1 origin "refs/tags/v$version:refs/tags/v$version"
+            test "$(git -C upstream rev-parse HEAD)" = "$(git -C upstream rev-parse "v$version^{commit}")" || {
+              echo "::error::upstream/ is not checked out at proton-gallery's v$version"
+              exit 1
+            }
+          else
+            version="$upstream"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building Axion Gallery $version from upstream $(git -C upstream describe --tags --always)"
+
+  linux:
+    name: Linux tarball
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream
+      - name: Install platform dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxkbcommon-dev libwayland-dev libudev-dev libegl1-mesa-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - name: Build the Axion tarball
+        working-directory: upstream
+        run: |
+          cargo build --release --locked -p pg-desktop --bin proton-gallery --features axion
+          cargo tree --locked -e normal -p pg-desktop --features axion | grep -qF axion-client
+          stage="$RUNNER_TEMP/axion-gallery-$VERSION"
+          mkdir -p "$stage" ../dist
+          install -m 755 target/release/proton-gallery "$stage/axion-gallery"
+          cp LICENSE "$stage/"
+          printf '%s\n' \
+            "Axion Gallery $VERSION, the Axion build of Proton Gallery." \
+            "It signs in to Proton and to a self-hosted Axion server." \
+            "Axion is not affiliated with Proton AG: https://github.com/narrrl/axion/blob/main/docs/AXION.md" \
+            > "$stage/README"
+          tar -C "$RUNNER_TEMP" -czf "../dist/axion-gallery-$VERSION-x86_64-linux.tar.gz" "axion-gallery-$VERSION"
+          tar -tzf "../dist/axion-gallery-$VERSION-x86_64-linux.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/axion-gallery-*.tar.gz
+          if-no-files-found: error
+
+  # The `axion` flavour's release APK, signed with the key Proton Gallery and
+  # Axion Gallery have always been signed with, so installed copies update.
+  android:
+    name: Android APK
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream
+          key: android-ndk-${{ env.NDK_VERSION }}-cargo-ndk-${{ env.CARGO_NDK_VERSION }}
+      # The action's default package list includes "tools", which the SDK
+      # repository no longer offers, so name the packages explicitly.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools ndk;${{ env.NDK_VERSION }} build-tools;${{ env.BUILD_TOOLS }} platforms;android-36
+      - name: cargo-ndk
+        run: |
+          if ! cargo ndk --version 2>/dev/null | grep -Fxq "cargo-ndk ${CARGO_NDK_VERSION}"; then
+            cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked
+          fi
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Signed release APK
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          PG_ANDROID_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          PG_ANDROID_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          PG_ANDROID_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+        run: |
+          test -n "$RELEASE_KEYSTORE_BASE64"
+          keystore="$RUNNER_TEMP/release.p12"
+          (umask 077 && printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$keystore")
+          unset RELEASE_KEYSTORE_BASE64
+          PG_ANDROID_KEYSTORE="$keystore" upstream/android/gradlew -p upstream/android --no-daemon --no-configuration-cache \
+            assembleAxionRelease lintAxionRelease
+          rm -f "$keystore"
+          apk=upstream/android/app/build/outputs/apk/axion/release/app-axion-release.apk
+          "$ANDROID_HOME/build-tools/${BUILD_TOOLS}/apksigner" verify --print-certs "$apk" | grep -v -i "password"
+          mkdir -p dist
+          cp "$apk" "dist/axion-gallery-v$VERSION.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/*.apk
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [verify, linux, android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      # Upstream's changelog section for this version, under a line that says
+      # what this build is.
+      - name: Release notes
+        run: |
+          {
+            echo "Axion Gallery $VERSION, the Axion build of [Proton Gallery $VERSION](https://github.com/narrrl/proton-gallery/releases/tag/v$VERSION), for self-hosted [Axion](https://github.com/narrrl/axion) servers. Not affiliated with Proton AG."
+            echo
+            awk -v heading="## $VERSION" '
+              /^## / { if (printing) exit; printing = ($0 == heading); next }
+              printing { print }
+            ' upstream/CHANGELOG.md
+          } > release-notes.md
+          grep -q '[^[:space:]]' <(tail -n +3 release-notes.md) || {
+            echo "::error::upstream/CHANGELOG.md has no section for $VERSION"
+            exit 1
+          }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Axion Gallery $VERSION" --notes-file release-notes.md
+
+  aur:
+    name: Publish axion-gallery-bin
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    permissions:
+      contents: write
+    env:
+      # makepkg refuses to run as root, so the packaging steps run as `builder`.
+      HOME: /home/builder
+
+    steps:
+      - name: Install packaging tools
+        run: pacman -Syu --noconfirm --needed git openssh pacman-contrib
+
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          # The updated recipe is committed back to main, not to the tag.
+          ref: main
+
+      - name: Create build user
+        run: |
+          useradd --create-home builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+
+      - name: Configure AUR access
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          install -d -m700 -o builder -g builder "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
+          cat > "$HOME/.ssh/config" <<'EOM'
+          Host aur.archlinux.org
+            IdentityFile ~/.ssh/aur
+            User aur
+          EOM
+          # Pin the host key to the fingerprint published on aur.archlinux.org.
+          for attempt in 1 2 3 4 5; do
+            ssh-keyscan -T 15 -t ed25519 aur.archlinux.org > "$HOME/.ssh/known_hosts" &&
+              [ -s "$HOME/.ssh/known_hosts" ] && break
+            echo "ssh-keyscan attempt $attempt returned no key; retrying"
+            sleep 10
+          done
+          ssh-keygen -lf "$HOME/.ssh/known_hosts" | grep -q 'SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4'
+          chown -R builder: "$HOME/.ssh"
+          chmod 600 "$HOME/.ssh/aur"
+          runuser -u builder -- git config --global user.name 'Nils Pukropp'
+          runuser -u builder -- git config --global user.email 'contact@narl.io'
+
+      - name: Update the recipe
+        run: runuser -u builder -- aur/update.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Publish to the AUR
+        run: runuser -u builder -- aur/push.sh
+
+      - name: Commit the updated recipe to main
+        run: |
+          runuser -u builder -- git add aur
+          if ! runuser -u builder -- git diff --cached --quiet; then
+            runuser -u builder -- git commit -m "chore(aur): update axion-gallery-bin to ${GITHUB_REF_NAME#v}"
+            runuser -u builder -- git push origin HEAD:main
+          fi
