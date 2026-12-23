@@ -32,6 +32,7 @@ repository only builds and releases it:
 |---|---|
 | `upstream/` | proton-gallery as a git submodule, checked out at the release it packs |
 | `aur/` | The `axion-gallery-bin` AUR recipe and the scripts that update and publish it |
+| `.github/workflows/follow-upstream.yml` | Releases each new proton-gallery release from here, every day |
 | `.github/workflows/release.yml` | Builds the Linux tarball and the signed Android APK, releases them and publishes to the AUR |
 
 Bugs in the app itself go to
@@ -50,6 +51,10 @@ android/gradlew -p android assembleAxionDebug                    # Android
 ## Releasing
 
 Each release packs the proton-gallery release with the same version.
+
+This happens by itself: `.github/workflows/follow-upstream.yml` looks for a new proton-gallery release
+every day, moves `upstream/` to it, tags it here and starts the release workflow. Start it by hand
+to release at once. To release without it:
 
 1. Wait for proton-gallery's `vX.Y.Z` release.
 2. Move the submodule to it and commit:
